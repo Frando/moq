@@ -8,6 +8,7 @@
 use crate::WithMax as _;
 use crate::support;
 use crate::support::EveryRange;
+use moq_net::frame::Frame;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -38,7 +39,7 @@ fn info() -> Info {
 
 fn write(mut group: moq_net::group::Producer, key: u64) {
 	group
-		.write_frame(Timestamp::from_millis(key).unwrap(), &b"x"[..])
+		.write_frame(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
 		.unwrap();
 	group.finish().unwrap();
 }
@@ -91,7 +92,10 @@ async fn read(range: Range, by_time: bool) -> (BTreeSet<u64>, Vec<(u64, u64)>) {
 	broadcast.announce().unwrap();
 	track.start_at(4000).unwrap();
 	for key in [4000, 5000] {
-		write(track.create_group(moq_net::group::Info { start: key }).unwrap(), key);
+		let group = track
+			.create_group(Frame::new(Timestamp::from_millis(key).unwrap(), &b"x"[..]))
+			.unwrap();
+		group.finish().unwrap();
 	}
 
 	let subscriber = produce_origin(2);

@@ -3456,7 +3456,7 @@ impl Route {
 				entry
 					.server
 					.as_ref()
-					.is_some_and(|server| server.same_channel(&request.home))
+					.is_some_and(|server| server.is_clone(&request.home))
 			});
 			if !home {
 				return false;
@@ -4978,6 +4978,18 @@ impl FrontServe {
 				pending.epoch = entry.epoch;
 			}
 		}
+		// Whether another identity than the front's wins the path, with no node named: a request
+		// naming the claim's node still resolves the winner on its own front. A pinned front
+		// serves the identity its requests named, so another winning supersedes it too.
+		let everyone = Horizon {
+			node: NodeFilter::Any,
+			..self.horizon
+		};
+		let superseded = (self.resolved.as_ref().or(self.pin.as_ref())).is_some_and(|identity| {
+			table
+				.best_route(&self.path, everyone, &HashSet::new(), |_| true)
+				.is_some_and(|winner| winner.identity != *identity)
+		});
 		// Only a received route carries a hop chain or a claiming node: a local one needs
 		// no discovery.
 		let received = best.is_some_and(|entry| !entry.hops.is_empty() || entry.node.is_some());
@@ -4995,7 +5007,7 @@ impl FrontServe {
 			table
 				.fronts
 				.remove_if(&(self.path.clone(), self.horizon, self.pin.clone()), |front| {
-					front.request.same_channel(&self.request)
+					front.request.is_clone(&self.request)
 				});
 		}
 		let serving_closing = self
@@ -5008,7 +5020,11 @@ impl FrontServe {
 			let mut table = self.shared.lock();
 			self.discovered = Some(Interest::new(&mut table, &self.shared, self.path.clone()));
 		}
-		Event::Selected { best, serving_closing }
+		Event::Selected {
+			best,
+			serving_closing,
+			superseded,
+		}
 	}
 
 	/// Whether a route's refusal is the answer: only the current winner speaks for the
@@ -5539,7 +5555,7 @@ impl kio::Task for FrontServe {
 								.lock()
 								.fronts
 								.remove_if(&(self.path.clone(), self.horizon, self.pin.clone()), |front| {
-									front.request.same_channel(&self.request)
+									front.request.is_clone(&self.request)
 								});
 							if let Ok(mut pending) = self.request.write() {
 								pending.refused = refused;
@@ -7109,7 +7125,7 @@ impl OriginState {
 		self.routes
 			.covering(path)
 			.find(|entry| {
-				entry.lends && entry.live() && entry.server.as_ref().is_some_and(|other| other.same_channel(server))
+				entry.lends && entry.live() && entry.server.as_ref().is_some_and(|other| other.is_clone(server))
 			})
 			.filter(|entry| entry.authorizes(path))
 			.map(|entry| Lent {
@@ -7146,7 +7162,7 @@ impl OriginState {
 			for entry in self.routes.at_mut(at) {
 				let same = entry.lends
 					&& entry.identity == *spent
-					&& (entry.server.as_ref()).is_some_and(|other| other.same_channel(&server));
+					&& (entry.server.as_ref()).is_some_and(|other| other.is_clone(&server));
 				if same {
 					entry.identity = identity.clone();
 					entry.epoch = 0;
@@ -7238,7 +7254,7 @@ impl Claim {
 			return None;
 		}
 		let entry = table.best_route(path, Horizon::default(), &HashSet::new(), |entry| {
-			entry.server.as_ref().is_some_and(|entry| entry.same_channel(server))
+			entry.server.as_ref().is_some_and(|entry| entry.is_clone(server))
 		})?;
 		let via = entry.via;
 		let identity = entry.identity.clone();
@@ -7337,7 +7353,7 @@ impl ServeState {
 		if self.closed {
 			return None;
 		}
-		self.requests.remove_if(path, |p| p.same_channel(producer))?;
+		self.requests.remove_if(path, |p| p.is_clone(producer))?;
 		Some(())
 	}
 
@@ -7356,18 +7372,18 @@ impl ServeState {
 
 	/// Drop the still-pending entry, if it is still ours.
 	fn forget(shared: &kio::Shared<Self>, path: &Path, producer: &kio::Producer<PendingBroadcast>) {
-		shared.lock().requests.remove_if(path, |p| p.same_channel(producer));
+		shared.lock().requests.remove_if(path, |p| p.is_clone(producer));
 	}
 
 	/// Queue the still-pending entry again for the next handler, its requesters still waiting,
 	/// or drop it as [`Self::forget`] does when no handler is left to take it.
 	fn requeue(shared: &kio::Shared<Self>, path: &Path, producer: &kio::Producer<PendingBroadcast>) {
 		let mut state = shared.lock();
-		if !state.requests.get(path).is_some_and(|p| p.same_channel(producer)) {
+		if !state.requests.get(path).is_some_and(|p| p.is_clone(producer)) {
 			return;
 		}
 		if !state.requests.requeue(path.clone()) {
-			state.requests.remove_if(path, |p| p.same_channel(producer));
+			state.requests.remove_if(path, |p| p.is_clone(producer));
 		}
 	}
 }
@@ -7929,7 +7945,7 @@ impl Consumer {
 		};
 		let routing = self.proxy
 			&& subscribe.link() != Link::Local
-			&& self.shared.same_channel(&subscribe.shared)
+			&& self.shared.is_clone(&subscribe.shared)
 			&& whole(&self.root, &self.scope)
 			&& whole(subscribe.root(), &subscribe.scope);
 		routing.then(|| self.route_node().me())
@@ -9366,6 +9382,7 @@ impl TestSelection {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::frame::Frame;
 
 	#[test]
 	fn max_hops_caps_at_the_wire_bound() {
@@ -9481,7 +9498,9 @@ mod tests {
 		// The query is already in flight when metadata and the abort arrive together.
 		let track = track.accept(track::Info::timed());
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"history".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"history".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		track.abort(Error::App(7)).unwrap();
 		driver.poll(now, &waiter).unwrap();
@@ -9509,8 +9528,10 @@ mod tests {
 		let warns = count_drop_warnings("track::Producer dropped without finish", || {
 			let broadcast = Arc::new(broadcast::Info::default());
 			let source = track::Producer::new(broadcast.clone(), "catalog.json", crate::track::Info::timed());
-			let mut group = source.create_group(7u64.into()).unwrap();
-			group.write_frame(group.key_time(), b"snapshot".as_ref()).unwrap();
+			let mut group = source.create_empty(7u64.into()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"snapshot".as_ref()))
+				.unwrap();
 			group.finish().unwrap();
 			let source = source.finish().unwrap();
 
@@ -10288,7 +10309,9 @@ mod tests {
 			.unwrap();
 		let mut metered = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"frame".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"frame".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 
 		let mut read = unmetered.recv_group().await.unwrap().expect("a group");
@@ -10336,9 +10359,13 @@ mod tests {
 
 		let mut subscriber = broadcast.track("video").unwrap().subscribe(None).await.unwrap();
 		let bill = subscriber.bill();
-		let mut group = track.append_group(crate::Timestamp::from_millis(0).unwrap()).unwrap();
-		group.write_frame(crate::Timestamp::ZERO, b"dropped".as_ref()).unwrap();
-		group.write_frame(crate::Timestamp::ZERO, b"sent".as_ref()).unwrap();
+		let mut group = track.append_empty(crate::Timestamp::from_millis(0).unwrap()).unwrap();
+		group
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"dropped".as_ref()))
+			.unwrap();
+		group
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"sent".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 
 		let mut read = subscriber.recv_group().await.unwrap().expect("a group");
@@ -10389,8 +10416,8 @@ mod tests {
 				.sum()
 		};
 
-		let mut live = track.create_group(crate::group::Info { start: 1 }).unwrap();
-		live.write_frame(crate::Timestamp::from_millis(1).unwrap(), b"live".as_ref())
+		let mut live = track.create_empty(crate::group::Info { start: 1 }).unwrap();
+		live.write_frame(Frame::new(crate::Timestamp::from_millis(1).unwrap(), b"live".as_ref()))
 			.unwrap();
 		live.finish().unwrap();
 		assert_eq!(ingress(), 4);
@@ -10402,7 +10429,7 @@ mod tests {
 			.unwrap()
 			.expect("a fresh group");
 		fetched
-			.write_frame(crate::Timestamp::ZERO, b"fetched".as_ref())
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"fetched".as_ref()))
 			.unwrap();
 		fetched.finish().unwrap();
 		fetch.await.unwrap();
@@ -10441,7 +10468,7 @@ mod tests {
 			let subscriber = track.subscribe(None);
 			let consumer = track.consume();
 			track
-				.create_group(crate::group::Info { start: 0 })
+				.create_empty(crate::group::Info { start: 0 })
 				.unwrap()
 				.finish()
 				.unwrap();
@@ -12802,7 +12829,9 @@ mod tests {
 
 				let source = request.accept(crate::track::Info::timed());
 				let mut group = source.append_next().unwrap();
-				group.write_frame(group.key_time(), b"late".as_ref()).unwrap();
+				group
+					.write_frame(Frame::new(group.key_time(), b"late".as_ref()))
+					.unwrap();
 				group.finish().unwrap();
 				let source = source.finish().unwrap();
 
@@ -12847,8 +12876,10 @@ mod tests {
 			.expect("the front asked the source")
 			.expect("request");
 		let source = request.request_start(None).accept(crate::track::Info::timed());
-		let mut group = source.create_group(0u64.into()).unwrap();
-		group.write_frame(group.key_time(), b"snapshot".as_ref()).unwrap();
+		let mut group = source.create_empty(0u64.into()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"snapshot".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let source = source.finish().unwrap();
 		let mut subscription = subscribing.await.unwrap().expect("subscribe");
@@ -12900,7 +12931,9 @@ mod tests {
 		let upstream = broadcast::Info::new().produce();
 		let source = upstream.create_track("video", crate::track::Info::timed()).unwrap();
 		let mut group = source.append_next().unwrap();
-		group.write_frame(group.key_time(), b"live".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"live".as_ref()))
+			.unwrap();
 
 		let counts = || {
 			let table = producer.shared.lock();
@@ -12979,7 +13012,9 @@ mod tests {
 		let upstream = broadcast::Info::new().produce();
 		let source = upstream.create_track("video", crate::track::Info::timed()).unwrap();
 		let mut group = source.append_next().unwrap();
-		group.write_frame(group.key_time(), b"live".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"live".as_ref()))
+			.unwrap();
 		let fronts = || producer.shared.lock().fronts.len();
 
 		let pending = consumer.request("room/alice", None);
@@ -13113,7 +13148,9 @@ mod tests {
 		let upstream = broadcast::Info::new().produce();
 		let source = upstream.create_track("video", crate::track::Info::timed()).unwrap();
 		let mut group = source.append_next().unwrap();
-		group.write_frame(group.key_time(), b"live".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"live".as_ref()))
+			.unwrap();
 		let fronts = || producer.shared.lock().fronts.len();
 
 		let pending = producer.consume().request("room/alice", None);
@@ -13222,9 +13259,9 @@ mod tests {
 			.await
 			.unwrap()
 			.accept(crate::track::Info::timed());
-		let mut group = source.create_group(0u64.into()).unwrap();
-		group.write_frame(group.key_time(), b"a".as_ref()).unwrap();
-		group.write_frame(group.key_time(), b"b".as_ref()).unwrap();
+		let mut group = source.create_empty(0u64.into()).unwrap();
+		group.write_frame(Frame::new(group.key_time(), b"a".as_ref())).unwrap();
+		group.write_frame(Frame::new(group.key_time(), b"b".as_ref())).unwrap();
 		let mut subscription = subscribing.await.unwrap().unwrap();
 		let mut reading = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(read(&mut reading).await, b"a");
@@ -13274,23 +13311,25 @@ mod tests {
 					.unwrap()
 					.expect("a fresh group");
 				for frame in [b"a", b"b", b"c"] {
-					group.write_frame(group.key_time(), frame.as_ref()).unwrap();
+					group.write_frame(Frame::new(group.key_time(), frame.as_ref())).unwrap();
 				}
 				serving.lock().unwrap().push(group);
 			}
 		});
 		let mut next = request.request_start(None).accept(crate::track::Info::timed());
 		next.start_at(0).unwrap();
-		let mut next_group = next.create_group(0u64.into()).unwrap();
+		let mut next_group = next.create_empty(0u64.into()).unwrap();
 		next_group.start_at(2).unwrap();
-		next_group.write_frame(next_group.key_time(), b"c".as_ref()).unwrap();
+		next_group
+			.write_frame(Frame::new(next_group.key_time(), b"c".as_ref()))
+			.unwrap();
 		assert_eq!(read(&mut reading).await, b"c", "dies_first={dies_first}");
 
 		// A preempted route still owns its open group: its writer and other readers carry
 		// on, and its copy of the frame the replacement already wrote is a duplicate.
 		if let Some((group, ..)) = &mut first {
 			let mut independent = group.consume();
-			group.write_frame(group.key_time(), b"c".as_ref()).unwrap();
+			group.write_frame(Frame::new(group.key_time(), b"c".as_ref())).unwrap();
 			for expect in [b"a", b"b", b"c"] {
 				assert_eq!(read(&mut independent).await, expect);
 			}
@@ -13333,9 +13372,11 @@ mod tests {
 		);
 
 		// The continuation still flows to both.
-		next_group.write_frame(next_group.key_time(), b"d".as_ref()).unwrap();
+		next_group
+			.write_frame(Frame::new(next_group.key_time(), b"d".as_ref()))
+			.unwrap();
 		for group in fetched.lock().unwrap().iter_mut() {
-			group.write_frame(group.key_time(), b"d".as_ref()).unwrap();
+			group.write_frame(Frame::new(group.key_time(), b"d".as_ref())).unwrap();
 		}
 		assert_eq!(read(&mut reading).await, b"d");
 		assert_eq!(read(&mut late).await, b"d");
@@ -13375,7 +13416,9 @@ mod tests {
 			.expect("request");
 		let source = request.accept(crate::track::Info::timed());
 		let mut group = source.append_next().unwrap();
-		group.write_frame(group.key_time(), b"cached".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"cached".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut subscription = subscribing.await.unwrap().expect("subscribe");
 		subscription.recv_group().await.unwrap().expect("the cached group");
@@ -13400,8 +13443,10 @@ mod tests {
 
 		// A fresh source copy numbers groups past what the cache already delivered.
 		let source = request.accept(crate::track::Info::timed());
-		let mut group = source.create_group(1u64.into()).unwrap();
-		group.write_frame(group.key_time(), b"late".as_ref()).unwrap();
+		let mut group = source.create_empty(1u64.into()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"late".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let _source = source.finish().unwrap();
 
@@ -15357,7 +15402,9 @@ mod tests {
 		for name in ["a", "b"] {
 			let track = source.create_track(name, crate::track::Info::timed()).unwrap();
 			let mut group = track.append_next().unwrap();
-			group.write_frame(group.key_time(), name.as_bytes()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), name.as_bytes()))
+				.unwrap();
 			group.finish().unwrap();
 			// The producer stays alive: the track is open, like a live SI track.
 			std::mem::forget(track);
@@ -15689,7 +15736,9 @@ mod tests {
 			let source = broadcast::Info::new().produce();
 			let track = source.create_track("video", crate::track::Info::timed()).unwrap();
 			let mut group = track.append_next().unwrap();
-			group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+				.unwrap();
 			group.finish().unwrap();
 			request.serve(&source);
 
@@ -15744,12 +15793,16 @@ mod tests {
 		// The same content: group 0 was already delivered through the old route,
 		// so the track resumes at group 1.
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		request.serve(&replacement);
 
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"resumed".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"resumed".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 
 		let mut group = rig
@@ -16091,7 +16144,7 @@ mod tests {
 	#[cfg(feature = "async")]
 	async fn deliver(track: &track::Producer, subscription: &mut track::Subscriber, payload: &'static [u8]) {
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), payload).unwrap();
+		group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
 		group.finish().unwrap();
 		let mut group = next_group(subscription).await.unwrap().expect("track ended early");
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], payload);
@@ -16485,7 +16538,9 @@ mod tests {
 			let successor = broadcast::Info::new().produce();
 			let track = successor.create_track("video", replacement).unwrap();
 			let mut group = track.append_next().unwrap();
-			group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+				.unwrap();
 			group.finish().unwrap();
 			request.serve(&successor);
 			rig.incumbent_track.clone().abort(Error::Dropped).unwrap();
@@ -16532,9 +16587,11 @@ mod tests {
 		let (mut rig, incumbent, source) = ResumeRig::new(&[10]).await;
 		let mut group = rig
 			.incumbent_track
-			.create_group(crate::group::Info { start: 5 })
+			.create_empty(crate::group::Info { start: 5 })
 			.unwrap();
-		group.write_frame(group.key_time(), b"five".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"five".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		assert_eq!(rig.subscription.recv_group().await.unwrap().unwrap().start, 5);
 		let standby = rig.standby(&[10, 20]);
@@ -16564,7 +16621,9 @@ mod tests {
 			server.update(RouteInfo::new().with_hops(hops(&[11]))).unwrap();
 
 			let mut group = rig.incumbent_track.append_next().unwrap();
-			group.write_frame(group.key_time(), b"after".as_ref()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"after".as_ref()))
+				.unwrap();
 			group.finish().unwrap();
 			let mut group = next_group(&mut rig.subscription)
 				.await
@@ -16613,7 +16672,9 @@ mod tests {
 			let source = broadcast::Info::new().produce();
 			let track = source.create_track("video", crate::track::Info::timed()).unwrap();
 			let mut group = track.append_next().unwrap();
-			group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+			group
+				.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+				.unwrap();
 			group.finish().unwrap();
 			request.serve(&source);
 
@@ -16641,11 +16702,15 @@ mod tests {
 					let replacement = broadcast::Info::new().produce();
 					let track = replacement.create_track("video", crate::track::Info::timed()).unwrap();
 					let mut group = track.append_next().unwrap();
-					group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+					group
+						.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+						.unwrap();
 					group.finish().unwrap();
 					request.serve(&replacement);
 					let mut group = track.append_next().unwrap();
-					group.write_frame(group.key_time(), b"resumed".as_ref()).unwrap();
+					group
+						.write_frame(Frame::new(group.key_time(), b"resumed".as_ref()))
+						.unwrap();
 					group.finish().unwrap();
 
 					let mut group = next_group(&mut subscription).await.unwrap().expect("resumed group");
@@ -16679,7 +16744,9 @@ mod tests {
 		let source_a = broadcast::Info::new().produce();
 		let track_a = source_a.create_track("video", crate::track::Info::timed()).unwrap();
 		let mut group = track_a.append_next().unwrap();
-		group.write_frame(group.key_time(), b"from-a".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"from-a".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		request.serve(&source_a);
 
@@ -16731,7 +16798,9 @@ mod tests {
 		let source_b = broadcast::Info::new().produce();
 		let track_b = source_b.create_track("video", crate::track::Info::timed()).unwrap();
 		let mut group = track_b.append_next().unwrap();
-		group.write_frame(group.key_time(), b"from-b".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"from-b".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		request.serve(&source_b);
 
@@ -16771,7 +16840,9 @@ mod tests {
 
 		let track = source.create_track("audio", crate::track::Info::timed()).unwrap();
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"steady".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"steady".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 
 		let mut audio = rig
@@ -16922,7 +16993,9 @@ mod tests {
 			.expect("subscribe");
 		// A textbook clean end, innermost first: the group, the track, the broadcast.
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"tail".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"tail".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let track = track.finish().unwrap();
 		drop(track);
@@ -16976,7 +17049,9 @@ mod tests {
 		drop(server);
 		settle(|| resolved.is_closed()).await;
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"tail".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"tail".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let track = track.finish().unwrap();
 		drop(track);
@@ -17032,7 +17107,9 @@ mod tests {
 			.create_track("video", crate::track::Info::timed())
 			.unwrap();
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"cached".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"cached".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 
 		let resolved = consumer.request("room/alice", None).await.expect("resolves");
@@ -17073,7 +17150,9 @@ mod tests {
 			.expect("source closed");
 
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"live".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"live".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = kio::clock::timeout(Duration::from_secs(1), again.recv_group())
 			.await
@@ -17101,13 +17180,17 @@ mod tests {
 
 		let mut subscription = resolved.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut writing = track.append_next().unwrap();
-		writing.write_frame(writing.key_time(), b"head".as_ref()).unwrap();
+		writing
+			.write_frame(Frame::new(writing.key_time(), b"head".as_ref()))
+			.unwrap();
 		let mut reading = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(&reading.read_frame().await.unwrap().unwrap().payload[..], b"head");
 
 		drop(subscription);
 		kio::clock::sleep(Duration::from_millis(10)).await;
-		writing.write_frame(writing.key_time(), b"tail".as_ref()).unwrap();
+		writing
+			.write_frame(Frame::new(writing.key_time(), b"tail".as_ref()))
+			.unwrap();
 		writing.finish().unwrap();
 
 		let tail = kio::clock::timeout(Duration::from_secs(1), reading.read_frame())
@@ -17140,7 +17223,9 @@ mod tests {
 		let mut subscription = resolved.track("video").unwrap().subscribe(None).await.unwrap();
 
 		let mut aborted = track.append_next().unwrap();
-		aborted.write_frame(aborted.key_time(), b"head".as_ref()).unwrap();
+		aborted
+			.write_frame(Frame::new(aborted.key_time(), b"head".as_ref()))
+			.unwrap();
 		let mut reading = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(&reading.read_frame().await.unwrap().unwrap().payload[..], b"head");
 		aborted.abort(Error::Cancel).unwrap();
@@ -17150,7 +17235,7 @@ mod tests {
 
 		// The track carries on.
 		let mut next = track.append_next().unwrap();
-		next.write_frame(next.key_time(), b"next".as_ref()).unwrap();
+		next.write_frame(Frame::new(next.key_time(), b"next".as_ref())).unwrap();
 		next.finish().unwrap();
 		let mut group = kio::clock::timeout(Duration::from_secs(1), subscription.recv_group())
 			.await
@@ -17175,7 +17260,9 @@ mod tests {
 			.create_track("video", crate::track::Info::timed())
 			.unwrap();
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"cached".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"cached".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 
 		// The leaf's front view, which the next front serves from.
@@ -17221,7 +17308,9 @@ mod tests {
 			.expect("resubscribe should reach the leaf")
 			.expect("source open");
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"live".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"live".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		// Both held at once, the newest goes first.
 		let mut group = subscription.recv_group().await.unwrap().unwrap();
@@ -17240,7 +17329,9 @@ mod tests {
 		// A group the leaf produced while every front was parked: the fetch re-splices
 		// each hop to reach the leaf.
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"fetched".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"fetched".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let fetch = edge_resolved.track("video").unwrap().fetch_group(2, None);
 		let mut fetch = std::pin::pin!(fetch);
@@ -17280,7 +17371,9 @@ mod tests {
 			.await
 			.expect("subscribe");
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"before");
@@ -17299,7 +17392,9 @@ mod tests {
 
 		// Still spliced to the incumbent, still delivering.
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"still".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"still");
@@ -17328,7 +17423,9 @@ mod tests {
 		let resolved = pending.await.expect("resolves");
 		let mut subscription = resolved.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut group = old.append_next().unwrap();
-		group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = next_group(&mut subscription).await.unwrap().expect("first group");
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"before");
@@ -17381,7 +17478,7 @@ mod tests {
 		let resolved = pending.await.expect("resolves");
 		let video = resolved.track("video").unwrap();
 		let mut open = old.append_next().unwrap();
-		open.write_frame(open.key_time(), b"a".as_ref()).unwrap();
+		open.write_frame(Frame::new(open.key_time(), b"a".as_ref())).unwrap();
 		let finished = old.finish().unwrap();
 		let mut fetched = video.fetch_group(0, None).await.unwrap();
 		assert_eq!(&fetched.read_frame().await.unwrap().unwrap().payload[..], b"a");
@@ -17484,7 +17581,9 @@ mod tests {
 		}
 
 		let mut group = old.append_next().unwrap();
-		group.write_frame(group.key_time(), b"still".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = next_group(&mut subscription)
 			.await
@@ -17527,7 +17626,9 @@ mod tests {
 		let resolved = pending.await.expect("resolves");
 		let mut subscription = resolved.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut group = old.append_next().unwrap();
-		group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = next_group(&mut subscription).await.unwrap().expect("first group");
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"before");
@@ -17550,7 +17651,9 @@ mod tests {
 		}
 
 		let mut group = old.append_next().unwrap();
-		group.write_frame(group.key_time(), b"last".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"last".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = next_group(&mut subscription)
 			.await
@@ -17592,7 +17695,9 @@ mod tests {
 		}
 
 		let mut group = old.append_next().unwrap();
-		group.write_frame(group.key_time(), b"still".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = next_group(&mut subscription)
 			.await
@@ -17626,7 +17731,9 @@ mod tests {
 			kio::clock::sim::yield_now().await;
 		}
 		let mut group = old.append_next().unwrap();
-		group.write_frame(group.key_time(), b"last".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"last".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let _old = old.finish().unwrap();
 		replacement.abort(Error::App(7)).unwrap();
@@ -17649,7 +17756,9 @@ mod tests {
 		let resolved = producer.consume().request("room/alice", None).await.unwrap();
 		let video = resolved.track("video").unwrap();
 		let mut group = old.append_next().unwrap();
-		group.write_frame(group.key_time(), b"last".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"last".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut later = video
 			.subscribe(crate::track::Subscription {
@@ -17825,7 +17934,9 @@ mod tests {
 			kio::clock::sim::yield_now().await;
 		}
 		let mut group = old.append_next().unwrap();
-		group.write_frame(group.key_time(), b"draining".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"draining".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = next_group(&mut subscription).await.unwrap().expect("draining group");
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"draining");
@@ -17846,7 +17957,9 @@ mod tests {
 
 		let mut again = resolved.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut group = old.append_next().unwrap();
-		group.write_frame(group.key_time(), b"after".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"after".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let outcome = kio::clock::timeout(Duration::from_secs(5), async {
 			loop {
@@ -17875,7 +17988,7 @@ mod tests {
 		let (producer, _server, _upstream, old, subscription) = remote_front().await;
 		let resolved = producer.consume().request("room/alice", None).await.unwrap();
 		let mut open = old.append_next().unwrap();
-		open.write_frame(open.key_time(), b"open".as_ref()).unwrap();
+		open.write_frame(Frame::new(open.key_time(), b"open".as_ref())).unwrap();
 		drop(subscription);
 		kio::clock::timeout(Duration::from_secs(1), old.demand().until(|wanted| !wanted))
 			.await
@@ -17949,7 +18062,9 @@ mod tests {
 		let resolved = consumer.request("room/alice", None).await.expect("resolves");
 		let mut subscription = resolved.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"before");
@@ -17993,7 +18108,9 @@ mod tests {
 		let resolved = consumer.request("room/alice", None).await.expect("resolves");
 		let mut subscription = resolved.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"before");
@@ -18015,11 +18132,13 @@ mod tests {
 		settle(|| resolved.is_closed()).await;
 
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"still".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		for payload in [b"wrong0".as_ref(), b"wrong1".as_ref()] {
 			let mut group = incompatible.append_next().unwrap();
-			group.write_frame(group.key_time(), payload).unwrap();
+			group.write_frame(Frame::new(group.key_time(), payload)).unwrap();
 			group.finish().unwrap();
 		}
 
@@ -18053,7 +18172,9 @@ mod tests {
 		let resolved = consumer.request("room/alice", None).await.expect("resolves");
 		let mut subscription = resolved.track("video").unwrap().subscribe(None).await.unwrap();
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"before".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"before".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		let mut group = subscription.recv_group().await.unwrap().unwrap();
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"before");
@@ -18074,7 +18195,9 @@ mod tests {
 		settle(|| resolved.is_closed()).await;
 
 		let mut group = track.append_next().unwrap();
-		group.write_frame(group.key_time(), b"still".as_ref()).unwrap();
+		group
+			.write_frame(Frame::new(group.key_time(), b"still".as_ref()))
+			.unwrap();
 		group.finish().unwrap();
 		request.reject(Error::NotFound);
 
@@ -18294,7 +18417,9 @@ mod tests {
 			.await
 			.expect("driver must finish once the producers are gone")
 			.unwrap();
-		track.write_frame(crate::Timestamp::ZERO, b"late".as_ref()).unwrap();
+		track
+			.write_frame(Frame::new(crate::Timestamp::ZERO, b"late".as_ref()))
+			.unwrap();
 		let mut late = pending.await.expect("subscribes");
 		let mut group = late.recv_group().await.expect("recv").expect("the source's group");
 		assert_eq!(&group.read_frame().await.unwrap().unwrap().payload[..], b"late");
@@ -18707,7 +18832,9 @@ mod tests {
 			.create_track("video", crate::track::Info::timed())
 			.unwrap();
 		let mut written = track.append_next().unwrap();
-		written.write_frame(written.key_time(), b"frame".as_ref()).unwrap();
+		written
+			.write_frame(Frame::new(written.key_time(), b"frame".as_ref()))
+			.unwrap();
 		written.finish().unwrap();
 		let _track = track.finish().unwrap();
 		let mut reader = resolved.track("video").unwrap().subscribe(None).await.unwrap();
@@ -18796,7 +18923,9 @@ mod tests {
 			.unwrap();
 
 		let mut stalled = track.append_next().unwrap();
-		stalled.write_frame(stalled.key_time(), b"x".as_slice()).unwrap();
+		stalled
+			.write_frame(Frame::new(stalled.key_time(), b"x".as_slice()))
+			.unwrap();
 		// A successor, so the stalled group is not the protected live edge. Its
 		// timestamp is inside the max age, so the stalled group stays fresh and
 		// subscription expiry never skips it: only reclamation can bound it.
@@ -18832,7 +18961,9 @@ mod tests {
 			.unwrap();
 
 		let mut stalled = track.append_next().unwrap();
-		stalled.write_frame(stalled.key_time(), b"x".as_slice()).unwrap();
+		stalled
+			.write_frame(Frame::new(stalled.key_time(), b"x".as_slice()))
+			.unwrap();
 		let _successor = track.append_next().unwrap();
 
 		let mut reading = stalled.consume();

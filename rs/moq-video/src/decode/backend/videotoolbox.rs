@@ -330,7 +330,7 @@ impl VideoToolbox {
 		let queued = sink.frames.drain(..).try_for_each(|(surface, sample)| {
 			let timestamp = take_timestamp(&mut self.pending, sample)?;
 			self.ready
-				.push_back(Frame::new(Surface::PixelBuffer(surface), timestamp));
+				.push_back(Frame::new(timestamp, Surface::PixelBuffer(surface)));
 			Ok(())
 		});
 		sink.frames.clear();

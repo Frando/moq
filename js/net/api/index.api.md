@@ -404,7 +404,7 @@ export namespace Error {
 
 export namespace Frame {
 	export class Consumer {
-		get arrived(): Clock.Instant | undefined;
+		get created(): Clock.Instant | undefined;
 		readonly index: number;
 		readAll(): Promise<Uint8Array>;
 		readChunk(): Promise<Uint8Array | undefined>;
@@ -417,7 +417,7 @@ export namespace Frame {
 	}
 	export class Producer {
 		abort(error: Error): void;
-		finish(): void;
+		finish(): Group.Producer;
 		get remaining(): number;
 		readonly size: number;
 		readonly timestamp: Time.Timestamp;
@@ -427,9 +427,9 @@ export namespace Frame {
 
 export namespace Group {
 	export class Consumer {
-		get arrived(): Clock.Instant;
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
+		get created(): Clock.Instant;
 		get done(): boolean;
 		get end(): bigint | undefined;
 		get frameCount(): number;
@@ -453,7 +453,7 @@ export namespace Group {
 		readonly start: bigint;
 	}
 	export interface Frame {
-		arrived?: Clock.Instant;
+		created?: Clock.Instant;
 		payload: Uint8Array;
 		timestamp: Time.Timestamp;
 	}
@@ -665,6 +665,7 @@ export const StreamCode: ((code: number) => StreamCode) & {
 	readonly Internal: StreamCode;
 	readonly MalformedTrack: StreamCode;
 	readonly NotFound: StreamCode;
+	readonly NotSupported: StreamCode;
 	readonly Old: StreamCode;
 	readonly SessionClosed: StreamCode;
 	readonly Skip: StreamCode;
@@ -754,7 +755,8 @@ export namespace Track {
 		abort(error: Error): void;
 		close(): void;
 		readonly closed: Signals.GetPromise<Error | null>;
-		createGroup(key: bigint): Group.Producer;
+		createFrame(info: Frame.Info): Frame.Producer;
+		createGroup(frame: Group.Frame): Group.Producer;
 		info(): Promise<Track.Info>;
 		readonly name: string;
 		requests(): Track.Requests;
@@ -825,11 +827,14 @@ export namespace Track {
 		constructor(name: string);
 		abort(error: Error): void;
 		accept(info?: Track.InfoInit): this;
-		appendGroup(start: Time.Timestamp): Group.Producer;
+		appendFrame(info: Frame.Info): Frame.Producer;
+		appendGroup(frame: Group.Frame): Group.Producer;
 		close(): void;
 		get closed(): Signals.GetPromise<Error | null>;
-		createGroup(key: bigint): Group.Producer;
+		createFrame(info: Frame.Info): Frame.Producer;
+		createGroup(frame: Group.Frame): Group.Producer;
 		demand(): Track.Demand;
+		dropGroups(start: bigint, end: bigint, error: Error): void;
 		fail(error: Error): Track.Finished;
 		finish(): Track.Finished;
 		finishAt(end: Track.Position): void;
