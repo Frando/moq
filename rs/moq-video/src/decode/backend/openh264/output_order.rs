@@ -32,10 +32,12 @@
 //! An SPS that allows reordering, or that this cannot read, passes unchanged.
 
 use bytes::Bytes;
-use h264_reader::nal::sps::{PicOrderCntType, SeqParameterSet};
-use h264_reader::nal::{Nal, RefNal, UnitType};
+use h264_reader::nal::sps::SeqParameterSet;
+use h264_reader::nal::{Nal, RefNal};
 use h264_reader::rbsp::BitRead;
 use moq_mux::codec::annexb;
+
+use super::super::reorder::{h264_rules_out_reordering, parse_h264_sps as parse_sps};
 
 /// `nal_unit_type` of a sequence parameter set.
 const SPS: u8 = 7;
@@ -182,24 +184,10 @@ fn slice_pps(nal: &[u8]) -> Option<u8> {
 	u8::try_from(bits.read_ue("pic_parameter_set_id").ok()?).ok()
 }
 
-/// Parses an SPS NAL unit, or `None` when it is malformed.
-fn parse_sps(nal: &[u8]) -> Option<SeqParameterSet> {
-	let parsed = RefNal::new(nal, &[], true);
-	if parsed.header().ok()?.nal_unit_type() != UnitType::SeqParameterSet {
-		return None;
-	}
-	SeqParameterSet::from_bits(parsed.rbsp_bits()).ok()
-}
-
 /// Returns the SPS NAL unit `nal` relabelled, when it is one of a Main or High
 /// stream whose pictures come out in decoding order.
 fn relabel_sps(nal: &[u8], sps: &SeqParameterSet) -> Option<Vec<u8>> {
-	let reorder = sps
-		.vui_parameters
-		.as_ref()
-		.and_then(|vui| vui.bitstream_restrictions.as_ref())
-		.map(|restrictions| restrictions.max_num_reorder_frames);
-	if !matches!(sps.pic_order_cnt, PicOrderCntType::TypeTwo) && reorder != Some(0) {
+	if !h264_rules_out_reordering(sps) {
 		return None;
 	}
 

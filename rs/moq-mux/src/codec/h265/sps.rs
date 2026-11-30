@@ -119,6 +119,14 @@ impl Sps {
 		self.tail.as_ref()?.vui.signal
 	}
 
+	/// Return `sps_max_num_reorder_pics` at the highest sub-layer: how many
+	/// pictures can precede any picture in decoding order and follow it in
+	/// output order (7.4.3.2.1). Zero means output order is decoding order.
+	/// `None` when the SPS was kept without the fields after its head.
+	pub fn max_num_reorder_pics(&self) -> Option<u32> {
+		Some(self.tail.as_ref()?.max_num_reorder_pics)
+	}
+
 	/// Parse an SPS NAL unit, keeping only its head when a later value is refused.
 	pub(crate) fn parse_or_head(nal: &[u8]) -> Result<Self> {
 		let (head, tail) = read(nal)?;

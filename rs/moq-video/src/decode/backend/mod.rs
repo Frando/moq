@@ -34,6 +34,9 @@ mod openh264;
 #[cfg(test)]
 pub(crate) mod probe;
 
+#[cfg(any(apple, feature = "openh264", test))]
+mod reorder;
+
 #[cfg(feature = "vpx")]
 mod vpx;
 
