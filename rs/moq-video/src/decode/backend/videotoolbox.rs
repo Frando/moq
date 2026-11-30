@@ -185,8 +185,9 @@ pub(crate) struct VideoToolbox {
 	sample_index: u64,
 	/// The timestamp of every sample VideoToolbox has not called back for yet,
 	/// by the id the callback returns. An entry leaves when its callback is
-	/// collected, or at the flush, never to make room: a picture VideoToolbox
-	/// holds for reordering keeps its timestamp however long it is held.
+	/// collected, or when its session is replaced or flushed, never to make
+	/// room: a picture VideoToolbox holds for reordering keeps its timestamp
+	/// however long it is held.
 	pending: HashMap<u64, Timestamp>,
 	sink: Box<Mutex<Sink>>,
 	/// Pictures paired with their timestamps, waiting for `receive`.
@@ -254,8 +255,9 @@ impl VideoToolbox {
 	/// (Re)build the decompression session when the parameter sets first appear
 	/// or change, leaving none while the set is still incomplete.
 	///
-	/// A session being replaced is finished first, so the pictures it delayed
-	/// land in the sink ahead of the new session's rather than being lost with it.
+	/// A session being replaced is finished and collected first, so the
+	/// pictures it delayed queue ahead of the new session's rather than being
+	/// lost with it, and its failures are logged rather than reported.
 	fn ensure_session(&mut self, vps: Option<Bytes>, sps: Option<Bytes>, pps: Option<Bytes>) -> Result<(), Error> {
 		if let Some(vps) = vps {
 			self.vps = Some(vps);
@@ -279,12 +281,21 @@ impl VideoToolbox {
 			return Ok(());
 		}
 		if let Some(old) = self.session.take() {
+			// A failure of the old session is not the new access unit's, so it
+			// is logged rather than refusing what may be a good keyframe.
 			let status = old.finish();
 			if status != 0 {
-				return Err(Error::codec(anyhow::anyhow!(
-					"VTDecompressionSessionWaitForAsynchronousFrames failed: {status}"
-				)));
+				tracing::warn!(
+					decoder = NAME,
+					status,
+					"the replaced decompression session failed to finish"
+				);
 			}
+			// Every callback of the old session is in the sink now. Collecting
+			// them logs their failures, and whatever sample is still pending
+			// never gets a callback, so its timestamp goes too.
+			self.collect(0..0);
+			self.pending.clear();
 		}
 
 		let format = create_format_description(self.codec, &params)?;
@@ -342,8 +353,7 @@ impl VideoToolbox {
 		// the slices into length-prefixed (4-byte) form.
 		let Split { vps, sps, pps, avcc } = Split::new(self.codec, access_unit)?;
 
-		// A rebuild finishes the old session's delayed pictures into the sink,
-		// where they wait with the rest to be collected.
+		// A rebuild finishes the old session and queues its delayed pictures.
 		self.ensure_session(vps, sps, pps)?;
 		// No parameter sets yet (e.g. a delta frame before the first keyframe).
 		let Some(live) = &self.session else {
