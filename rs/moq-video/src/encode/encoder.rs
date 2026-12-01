@@ -209,6 +209,21 @@ pub struct Config {
 	/// 16 has no floor at all. The other backends keep their own quality
 	/// controls, tuned per device.
 	pub qp_floor: Option<u8>,
+	/// The coarsest quantizer (0-51, lower is finer) the rate control may pick,
+	/// which bounds how blurry any frame can get. `None` (the default) lets the
+	/// rate control go as coarse as the cap needs.
+	///
+	/// A frame the cap cannot code this finely spends more than the cap instead,
+	/// so set it where a sharp picture matters more than holding the bitrate,
+	/// such as a screen share. Without it, a keyframe of a still, detailed
+	/// picture is held to a few frames of the cap and can come out as a blur
+	/// that the next second of frames clears. Values above 51 act as 51, and a
+	/// ceiling below the floor acts as the floor. [`Applied`]'s controls name
+	/// the ceiling that took effect.
+	///
+	/// openh264 and Media Foundation (where the MFT supports
+	/// `CODECAPI_AVEncVideoMaxQP`) read it. The other backends ignore it.
+	pub qp_ceiling: Option<u8>,
 	/// The color space of the input frames, written into the bitstream's VUI so a
 	/// decoder doesn't have to guess. `None` uses [`Color::infer`], which is both
 	/// what the crate's own RGB conversions produce and what a player falls back
@@ -265,6 +280,7 @@ impl Config {
 			backend: Backend::Auto,
 			preset: Preset::default(),
 			qp_floor: None,
+			qp_ceiling: None,
 			color: None,
 			resize: None,
 			#[cfg(target_os = "linux")]

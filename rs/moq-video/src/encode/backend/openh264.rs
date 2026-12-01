@@ -89,6 +89,11 @@ impl Openh264 {
 		// Clamped here rather than left to openh264, which reads a floor of 0 as
 		// unset and swaps in its default range, lowering the ceiling to 42 as well.
 		let floor = config.qp_floor.unwrap_or(MIN_QP).clamp(CODEC_MIN_QP, 51);
+		let ceiling = config.qp_ceiling.map_or(51, |ceiling| ceiling.clamp(floor, 51));
+		let quantizer = match config.qp_ceiling {
+			Some(_) => format!("QP {floor} floor, QP {ceiling} ceiling"),
+			None => format!("QP {floor} floor"),
+		};
 
 		// Measured at 720p and 1080p (see `examples/encode-presets.rs`): Low saves
 		// about 1.5 ms and 15% CPU per frame over Medium for under 0.1 dB, and High
@@ -97,11 +102,11 @@ impl Openh264 {
 		let (complexity, applied) = match config.preset {
 			Preset::LowLatency => (
 				Complexity::Low,
-				Applied::new(Preset::LowLatency, format!("low complexity, QP {floor} floor")),
+				Applied::new(Preset::LowLatency, format!("low complexity, {quantizer}")),
 			),
 			Preset::Balanced | Preset::Quality => (
 				Complexity::Medium,
-				Applied::new(Preset::Balanced, format!("medium complexity, QP {floor} floor")),
+				Applied::new(Preset::Balanced, format!("medium complexity, {quantizer}")),
 			),
 		};
 		let cfg = EncoderConfig::new()
@@ -110,7 +115,7 @@ impl Openh264 {
 			))
 			.max_frame_rate(FrameRate::from_hz(config.framerate.as_f64() as f32))
 			.rate_control_mode(RateControlMode::Bitrate)
-			.qp(QpRange::new(floor, 51))
+			.qp(QpRange::new(floor, ceiling))
 			// Real-time camera: prioritize latency over compression.
 			.usage_type(UsageType::CameraVideoRealTime)
 			.intra_frame_period(IntraFramePeriod::from_num_frames(interval))
@@ -418,6 +423,26 @@ mod tests {
 			assert!(
 				enc.applied().controls.contains(&format!("QP {expected} floor")),
 				"{floor:?}"
+			);
+		}
+	}
+
+	/// The configured ceiling reaches the codec, read back off the live
+	/// encoder: unset keeps 51, and a ceiling below the floor lands on the floor.
+	#[test]
+	fn the_qp_ceiling_reaches_the_codec() {
+		for (ceiling, expected) in [(None, 51), (Some(34), 34), (Some(10), 22), (Some(60), 51)] {
+			let mut enc = Openh264::new(&Config {
+				qp_ceiling: ceiling,
+				..config()
+			})
+			.unwrap();
+			enc.encode_all(&gray(), true).unwrap();
+			assert_eq!(enc.read_qp(), (22, expected), "{ceiling:?}");
+			assert_eq!(
+				enc.applied().controls.contains(&format!("QP {expected} ceiling")),
+				ceiling.is_some(),
+				"{ceiling:?}"
 			);
 		}
 	}

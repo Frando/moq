@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `encode::Config::qp_ceiling` sets the coarsest quantizer the rate control may pick, so a frame the cap cannot code that finely spends past the cap instead of blurring. It keeps a still screen sharp across keyframes: on an NVIDIA RTX 500 the Media Foundation encoder held a still, detailed 640x360 picture's keyframe to 11 KB at 13 dB PSNR, and QP 34 makes it 89 KB at 29 dB. openh264 and Media Foundation read it.
 - `capture::portal::Selection::restore_token` watches the portal restore token (`RestoreTokenConsumer::changed` reports the latest token, or `None` once cleared, coalescing changes in between), and `with_restore_token` seeds one, so a caller can persist a screen-cast grant across processes and skip the picker on a compositor that keeps grants. `RestoreToken` redacts itself in `Debug` output.
 - `encode::Config::resize` scales a frame at another size inside the encoder, so a `Sink` does it on its own thread rather than the caller's.
 - `encode::Config::qp_floor` sets the finest quantizer openh264's and VideoToolbox's rate control may pick. Unset keeps today's floors; a lower one lets the rate control code finer when the cap allows.

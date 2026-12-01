@@ -33,12 +33,12 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
 	CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
 	CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
-	CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIDeviceManager, IMFMediaBuffer,
-	IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform, METransformDrainComplete,
-	METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
-	MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
-	MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE,
-	MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+	CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIDeviceManager,
+	IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+	METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+	MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE,
+	MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
+	MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
 	MF_TRANSFORM_ASYNC_UNLOCK, MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer, MFCreateMediaType,
 	MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_0_255, MFNominalRange_16_235,
 	MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
@@ -166,7 +166,7 @@ impl MediaFoundation {
 		let codec_api = transform
 			.cast::<ICodecAPI>()
 			.map_err(|e| mf_err("MFT has no ICodecAPI", e))?;
-		let rate = Rate::probe(&codec_api);
+		let rate = Rate::probe(&codec_api, config.qp_ceiling);
 
 		tracing::info!(
 			encoder = NAME,
@@ -283,6 +283,9 @@ impl MediaFoundation {
 		self.set_rate(self.bitrate, None)?;
 		if self.rate.floor {
 			self.require(&CODECAPI_AVEncVideoMinQP, MIN_QP, "quantizer floor")?;
+		}
+		if let Some(ceiling) = self.rate.ceiling {
+			self.require(&CODECAPI_AVEncVideoMaxQP, ceiling, "quantizer ceiling")?;
 		}
 		Ok(())
 	}
@@ -842,6 +845,9 @@ struct Rate {
 	/// Whether the MFT supports sizing the buffer, set at [`BUFFER_FRAMES`];
 	/// otherwise it keeps its own.
 	buffer: bool,
+	/// The quantizer ceiling [`Config::qp_ceiling`] asked for, if the MFT
+	/// supports one: never below the floor, never above 51.
+	ceiling: Option<u32>,
 }
 
 /// One of the codec properties `set_rate` moves with the bitrate.
@@ -863,13 +869,19 @@ enum Mode {
 }
 
 impl Rate {
-	/// Read what the MFT advertises; nothing is set until the stream starts.
-	fn probe(codec_api: &ICodecAPI) -> Self {
+	/// Read what the MFT advertises, and settle the `ceiling` asked for against
+	/// it; nothing is set until the stream starts.
+	fn probe(codec_api: &ICodecAPI, ceiling: Option<u8>) -> Self {
 		let capped = rate_modes(codec_api).contains(&(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32));
+		let floor = supports(codec_api, &CODECAPI_AVEncVideoMinQP);
+		let lowest = if floor { MIN_QP } else { 0 };
 		Self {
 			mode: if capped { Mode::Capped } else { Mode::Constant },
-			floor: supports(codec_api, &CODECAPI_AVEncVideoMinQP),
+			floor,
 			buffer: supports(codec_api, &CODECAPI_AVEncCommonBufferSize),
+			ceiling: ceiling
+				.filter(|_| supports(codec_api, &CODECAPI_AVEncVideoMaxQP))
+				.map(|ceiling| u32::from(ceiling).clamp(lowest, 51)),
 		}
 	}
 }
@@ -889,6 +901,9 @@ impl std::fmt::Display for Rate {
 		match self.floor {
 			true => write!(f, ", QP floor {MIN_QP}")?,
 			false => f.write_str(", no QP floor")?,
+		}
+		if let Some(ceiling) = self.ceiling {
+			write!(f, ", QP ceiling {ceiling}")?;
 		}
 		match self.buffer {
 			true => write!(f, ", {BUFFER_FRAMES}-frame buffer"),
@@ -1070,7 +1085,60 @@ mod tests {
 	fn advertised(codec: Codec) -> Option<Rate> {
 		let _com = ComGuard::new().ok()?;
 		let transform = enumerate_encoder(OutputFormat::for_codec(codec).subtype).ok()?;
-		Some(Rate::probe(&transform.cast::<ICodecAPI>().ok()?))
+		Some(Rate::probe(&transform.cast::<ICodecAPI>().ok()?, None))
+	}
+
+	/// A still, detailed picture's periodic keyframe is held to a few frames of
+	/// the cap, which an NVIDIA RTX 500's MFT meets with a quantizer so coarse
+	/// the picture blurs (11 KB at 13 dB PSNR, against 37 dB for the frames
+	/// before it). A ceiling keeps it sharp by spending past the cap instead.
+	/// Skips without a hardware MFT, or one without a ceiling.
+	#[test]
+	fn a_ceiling_keeps_a_still_keyframe_sharp() {
+		let (width, height) = (640, 360);
+		let mut rgba = vec![255u8; width * height * 4];
+		for y in 0..height {
+			for x in 0..width {
+				// Dark strokes on white, like text.
+				if y % 14 < 10 && x % 8 < 6 && (x / 8 * 31 + y / 14 * 17 + x % 8 * 3 + y % 14 * 5) % 7 < 3 {
+					rgba[(y * width + x) * 4..][..3].fill(30);
+				}
+			}
+		}
+		let size = crate::Size::new(width as u32, height as u32);
+		// The bytes of the second keyframe, the first one rate control holds.
+		let keyframe = |ceiling: Option<u8>| {
+			let mut config = Config::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap());
+			config.backend = crate::encode::Backend::Named(NAME.into());
+			config.join = std::time::Duration::from_secs(1);
+			config.qp_ceiling = ceiling;
+			let mut encoder = crate::encode::Encoder::new(&config).ok()?;
+			let controls = encoder.applied().controls;
+			for index in 0..45u64 {
+				let surface = crate::Surface::rgba(&rgba, size).unwrap();
+				let timestamp = Timestamp::from_micros(index * 1_000_000 / 30).unwrap();
+				for unit in encoder.encode_all(&Frame::new(timestamp, surface)).unwrap() {
+					if unit.keyframe && unit.timestamp > Timestamp::from_micros(0).unwrap() {
+						return Some((unit.payload.len(), controls));
+					}
+				}
+			}
+			panic!("no second keyframe in 45 frames at a 1 s join");
+		};
+		let Some((held, _)) = keyframe(None) else {
+			eprintln!("skipping: no hardware H.264 MFT");
+			return;
+		};
+		let (sharp, controls) = keyframe(Some(34)).unwrap();
+		if !controls.contains("QP ceiling 34") {
+			eprintln!("skipping: the MFT has no quantizer ceiling ({controls})");
+			return;
+		}
+		eprintln!("second keyframe: {held} bytes without a ceiling, {sharp} with QP 34");
+		assert!(
+			sharp > 3 * held,
+			"the ceiling did not sharpen the keyframe: {held} -> {sharp}"
+		);
 	}
 
 	/// A calm scene spends well under a generous cap, held there by the
