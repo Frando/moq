@@ -469,8 +469,9 @@ const BFRAMES_PRESENTATION: [u64; 30] = [
 
 /// Decode the B-frame fixture with `decoder`, each access unit stamped with its
 /// presentation time, and check that the pictures come out in presentation
-/// order, flush included, each with its own access unit's timestamp.
-pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
+/// order, flush included, each with its own access unit's timestamp. Returns the
+/// pictures, so a caller can compare them with another backend's.
+pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) -> Vec<Frame> {
 	let mut units = split(include_bytes!("test_data/bframes_64x64_pattern_30f.h264"));
 	assert_eq!(units.len(), BFRAMES_PRESENTATION.len(), "the fixture split wrongly");
 	for (unit, place) in units.iter_mut().zip(BFRAMES_PRESENTATION) {
@@ -500,16 +501,44 @@ pub(super) fn check_presentation_order(name: &str, decoder: &mut dyn Backend) {
 		.map(|place| place * FRAME_MICROS as u128)
 		.collect();
 	assert_eq!(got, want, "{name} returned pictures out of presentation order");
+	decoded
 }
 
 /// Every backend returns the pictures of a stream with B-frames in presentation
 /// order, which is what [`Decoder`](super::Decoder) and its callers rely on.
+///
+/// Each picture also has to match the first backend's at the same place, so a
+/// backend cannot pass with the right timestamps on the wrong pictures. As in
+/// [`backends_agree`], decode is normatively exact, so the comparison is too.
 #[test]
 #[cfg(feature = "openh264")]
 fn b_frames_come_out_in_presentation_order() {
+	let mut anchor: Option<(&str, Vec<I420>)> = None;
 	for name in decoders() {
 		let mut decoder = open(name).expect("backend opened during probing");
-		check_presentation_order(name, decoder.as_mut());
+		let pictures: Vec<I420> = check_presentation_order(name, decoder.as_mut())
+			.iter()
+			.enumerate()
+			.map(|(i, frame)| {
+				frame
+					.surface
+					.to_i420()
+					.unwrap_or_else(|e| panic!("{name}: B-frame picture {i} would not download: {e}"))
+					.into_owned()
+			})
+			.collect();
+		match &anchor {
+			None => anchor = Some((name, pictures)),
+			Some((first, reference)) => {
+				for (i, (got, want)) in pictures.iter().zip(reference).enumerate() {
+					assert!(
+						got.data() == want.data(),
+						"{name} and {first} disagree on B-frame picture {i} ({})",
+						describe(got, want)
+					);
+				}
+			}
+		}
 	}
 }
 
