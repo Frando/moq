@@ -3711,12 +3711,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "kodecs-h264"
+version = "0.2.0"
+source = "git+https://github.com/Frando/kodecs?branch=feat%2Fvaapi-qp-range#6a49e7f9acd78177ab8da198ff5f41ab1994a391"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "kodecs-h265"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59c2a8e545899bd7204ed9ec56ea8170a156446a89e2af7dac00f098d1644ba5"
 dependencies = [
- "kodecs-h264",
+ "kodecs-h264 0.1.0",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "kodecs-h265"
+version = "0.1.0"
+source = "git+https://github.com/Frando/kodecs?branch=feat%2Fvaapi-qp-range#6a49e7f9acd78177ab8da198ff5f41ab1994a391"
+dependencies = [
+ "kodecs-h264 0.2.0",
  "thiserror 2.0.21",
 ]
 
@@ -3770,13 +3787,12 @@ dependencies = [
 [[package]]
 name = "kodecs-vaapi"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc073cfc6f6955e88a3e44699aa920deaddc563b1d417c07ca9c99e9182c0655"
+source = "git+https://github.com/Frando/kodecs?branch=feat%2Fvaapi-qp-range#6a49e7f9acd78177ab8da198ff5f41ab1994a391"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
- "kodecs-h264",
- "kodecs-h265",
+ "kodecs-h264 0.1.0",
+ "kodecs-h265 0.1.0 (git+https://github.com/Frando/kodecs?branch=feat%2Fvaapi-qp-range)",
  "libloading 0.9.1",
  "thiserror 2.0.21",
  "tracing",
@@ -4652,8 +4668,8 @@ dependencies = [
  "futures",
  "hang",
  "kio",
- "kodecs-h264",
- "kodecs-h265",
+ "kodecs-h264 0.1.0",
+ "kodecs-h265 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "libc",
  "memchr",
  "moq-json",
@@ -5058,8 +5074,8 @@ dependencies = [
  "futures",
  "hang",
  "kio",
- "kodecs-h264",
- "kodecs-h265",
+ "kodecs-h264 0.1.0",
+ "kodecs-h265 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "kodecs-nvenc",
  "kodecs-v4l",
  "kodecs-vaapi",

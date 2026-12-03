@@ -261,6 +261,8 @@ zeroize = { version = "1", features = ["derive"] }
 # the gateway and its simulated tests drive.
 [patch.crates-io]
 kio = { path = "rs/kio" }
+# encode::Config::qp, until kodecs-vaapi releases it.
+kodecs-vaapi = { git = "https://github.com/Frando/kodecs", branch = "feat/vaapi-qp-range" }
 
 [profile.dev]
 # Full DWARF is what makes a debug build enormous: the debug `libmoq_ffi.a`
